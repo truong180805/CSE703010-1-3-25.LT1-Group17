@@ -89,10 +89,58 @@ const runTest = async (req, res) => {
 const getHistory = async (req, res) => {
     try {
         const userId = req.user.userId;
-        // Lấy lịch sử, sắp xếp mới nhất lên đầu
-        const history = await TestHistory.find({ userId }).sort({ createdAt: -1 });
-        res.json(history);
+        
+        // 1. Nhận các tham số từ Frontend gửi lên qua query string (URL)
+        // Nếu không gửi, mặc định là trang 1, mỗi trang 10 dòng
+        const page = parseInt(req.query.page) || 1;
+        const limit = parseInt(req.query.limit) || 10; 
+        const startDate = req.query.startDate;
+        const endDate = req.query.endDate;
+
+        // 2. Xây dựng bộ lọc dữ liệu (Query Filter)
+        const query = { userId }; // Luôn chỉ lấy data của user đang đăng nhập
+
+        // Xử lý lọc theo khoảng thời gian nếu người dùng có chọn
+        if (startDate || endDate) {
+            query.createdAt = {}; // Khởi tạo object createdAt
+            if (startDate) {
+                // Ép về thời điểm 00:00:00 của ngày bắt đầu
+                query.createdAt.$gte = new Date(new Date(startDate).setHours(0, 0, 0, 0));
+            }
+            if (endDate) {
+                // Ép về thời điểm 23:59:59 của ngày kết thúc
+                query.createdAt.$lte = new Date(new Date(endDate).setHours(23, 59, 59, 999));
+            }
+        }
+
+        // 3. Tính toán vị trí bỏ qua (skip) cho thuật toán phân trang
+        // VD: Trang 1 -> bỏ qua 0 dòng. Trang 2 -> bỏ qua 10 dòng đầu.
+        const skip = (page - 1) * limit;
+
+        // 4. Truy vấn Database (Chạy song song 2 lệnh để tối ưu tốc độ)
+        const [historyData, totalRecords] = await Promise.all([
+            // Lệnh 1: Lấy đúng số lượng dữ liệu của trang hiện tại
+            TestHistory.find(query).sort({ createdAt: -1 }).skip(skip).limit(limit),
+            // Lệnh 2: Đếm TỔNG SỐ dữ liệu thỏa mãn bộ lọc (để tính ra tổng số trang)
+            TestHistory.countDocuments(query)
+        ]);
+
+        // 5. Tính tổng số trang
+        const totalPages = Math.ceil(totalRecords / limit);
+
+        // 6. Trả dữ liệu về cho Frontend
+        res.json({
+            data: historyData, // Mảng dữ liệu lịch sử
+            pagination: {
+                currentPage: page,
+                totalPages: totalPages,
+                totalRecords: totalRecords,
+                limit: limit
+            }
+        });
+
     } catch (error) {
+        console.error("Lỗi truy xuất lịch sử:", error);
         res.status(500).json({ error: 'Lỗi server khi lấy lịch sử.' });
     }
 };

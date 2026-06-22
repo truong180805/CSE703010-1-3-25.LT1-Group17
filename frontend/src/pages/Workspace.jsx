@@ -1,6 +1,7 @@
 import { useState } from 'react';
 import { useNavigate } from 'react-router-dom';
 import axios from 'axios';
+import * as XLSX from 'xlsx'; // Import thư viện Excel
 
 function Workspace() {
     const navigate = useNavigate();
@@ -8,26 +9,23 @@ function Workspace() {
     const token = localStorage.getItem('token');
 
     const defaultTab = {
-        id: Date.now(),
-        name: 'New Request',
-        url: '',
-        method: 'GET',
-        headers: '{\n  "Content-Type": "application/json"\n}',
-        body: '',
-        expectedStatus: '',
-        expectedBody: '',
-        result: null,
-        loading: false,
-        errorMsg: ''
+        id: Date.now(), name: 'New Request', url: '', method: 'GET',
+        headers: '{\n  "Content-Type": "application/json"\n}', body: '',
+        expectedStatus: '', expectedBody: '', result: null, loading: false, errorMsg: ''
     };
 
     const [tabs, setTabs] = useState([{ ...defaultTab }]);
     const [activeTabId, setActiveTabId] = useState(tabs[0].id);
     
-    // --- STATE MỚI: QUẢN LÝ LỊCH SỬ ---
+    // --- STATE QUẢN LÝ LỊCH SỬ, PHÂN TRANG & BỘ LỌC ---
     const [isHistoryOpen, setIsHistoryOpen] = useState(false);
     const [historyList, setHistoryList] = useState([]);
     const [loadingHistory, setLoadingHistory] = useState(false);
+    
+    const [currentPage, setCurrentPage] = useState(1);
+    const [totalPages, setTotalPages] = useState(1);
+    const [startDate, setStartDate] = useState('');
+    const [endDate, setEndDate] = useState('');
 
     const activeTab = tabs.find(tab => tab.id === activeTabId) || tabs[0];
 
@@ -77,10 +75,8 @@ function Workspace() {
             const parsedExpectedBody = activeTab.expectedBody ? JSON.parse(activeTab.expectedBody) : null;
 
             const payload = {
-                url: activeTab.url,
-                method: activeTab.method,
-                headers: parsedHeaders,
-                body: parsedBody,
+                url: activeTab.url, method: activeTab.method,
+                headers: parsedHeaders, body: parsedBody,
                 expectedStatus: activeTab.expectedStatus ? Number(activeTab.expectedStatus) : null,
                 expectedBody: parsedExpectedBody
             };
@@ -101,15 +97,23 @@ function Workspace() {
         }
     };
 
-    // --- TÍNH NĂNG MỚI: TẢI LỊCH SỬ TỪ BACKEND ---
-    const fetchHistory = async () => {
+    // --- HÀM TẢI LỊCH SỬ CÓ PHÂN TRANG VÀ LỌC ---
+    const fetchHistory = async (page = 1) => {
         setLoadingHistory(true);
         setIsHistoryOpen(true);
         try {
+            const params = { page, limit: 10 }; // Mặc định lấy 10 dòng mỗi trang
+            if (startDate) params.startDate = startDate;
+            if (endDate) params.endDate = endDate;
+
             const response = await axios.get('http://localhost:5000/api/test/history', {
-                headers: { Authorization: `Bearer ${token}` }
+                headers: { Authorization: `Bearer ${token}` },
+                params: params // Axios tự động nối tham số thành ?page=1&limit=10...
             });
-            setHistoryList(response.data);
+            
+            setHistoryList(response.data.data);
+            setCurrentPage(response.data.pagination.currentPage);
+            setTotalPages(response.data.pagination.totalPages);
         } catch (error) {
             console.error("Lỗi lấy lịch sử", error);
         } finally {
@@ -117,29 +121,45 @@ function Workspace() {
         }
     };
 
-    // --- TÍNH NĂNG MỚI: XUẤT BÁO CÁO CSV ---
-    const exportCSV = () => {
-        if (historyList.length === 0) return alert('Không có dữ liệu để xuất!');
-        
-        // Tạo tiêu đề cột
-        let csvContent = "Ngày Test,Method,URL,Expected Status,Actual Status,Response Time (ms),Kết Quả\n";
-        
-        // Duyệt qua từng dòng lịch sử
-        historyList.forEach(item => {
-            const date = new Date(item.createdAt).toLocaleString();
-            const row = `"${date}","${item.method}","${item.url}","${item.expected?.status || 'N/A'}","${item.actual?.status || 'N/A'}","${item.responseTime}","${item.overallResult}"`;
-            csvContent += row + "\n";
-        });
+    // --- HÀM XUẤT EXCEL CHUẨN ---
+    const exportExcel = async () => {
+        try {
+            // Lấy toàn bộ dữ liệu thỏa mãn bộ lọc để xuất báo cáo (limit=10000)
+            const params = { page: 1, limit: 10000 }; 
+            if (startDate) params.startDate = startDate;
+            if (endDate) params.endDate = endDate;
 
-        // Tạo file và tải xuống
-        const blob = new Blob([new Uint8Array([0xEF, 0xBB, 0xBF]), csvContent], { type: "text/csv;charset=utf-8;" }); // Hỗ trợ UTF-8 (Tiếng Việt)
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement("a");
-        link.setAttribute("href", url);
-        link.setAttribute("download", `Test_Report_${username}_${Date.now()}.csv`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+            const response = await axios.get('http://localhost:5000/api/test/history', {
+                headers: { Authorization: `Bearer ${token}` },
+                params: params
+            });
+
+            const dataToExport = response.data.data;
+            if (dataToExport.length === 0) return alert('Không có dữ liệu để xuất trong khoảng thời gian này!');
+
+            // Định dạng lại dữ liệu cho đẹp trước khi đưa vào Excel
+            const formattedData = dataToExport.map((item, index) => ({
+                "STT": index + 1,
+                "Ngày Test": new Date(item.createdAt).toLocaleString('vi-VN'),
+                "Method": item.method,
+                "URL": item.url,
+                "Expected Status": item.expected?.status || 'Bỏ qua',
+                "Actual Status": item.actual?.status || 'N/A',
+                "Response Time (ms)": item.responseTime,
+                "Kết Quả": item.overallResult
+            }));
+
+            // Tạo Worksheet và Workbook bằng thư viện xlsx
+            const worksheet = XLSX.utils.json_to_sheet(formattedData);
+            const workbook = XLSX.utils.book_new();
+            XLSX.utils.book_append_sheet(workbook, worksheet, "Bao_Cao_Test");
+            
+            // Tải file về
+            XLSX.writeFile(workbook, `Bao_Cao_Kiem_Thu_${username}_${Date.now()}.xlsx`);
+            
+        } catch (error) {
+            alert('Lỗi khi xuất báo cáo!');
+        }
     };
 
     return (
@@ -149,8 +169,7 @@ function Workspace() {
                     <h2>API Tester <span className="badge pass-bg" style={{fontSize: '12px', padding: '4px 8px'}}>PRO</span></h2>
                 </div>
                 <div className="user-area">
-                    {/* NÚT MỞ LỊCH SỬ */}
-                    <button onClick={fetchHistory} className="history-btn">🕒 Lịch sử & Báo cáo</button>
+                    <button onClick={() => fetchHistory(1)} className="history-btn">🕒 Lịch sử & Báo cáo</button>
                     <span>Xin chào, <strong>{username}</strong></span>
                     <button onClick={handleLogout} className="logout-btn">Đăng xuất</button>
                 </div>
@@ -168,14 +187,13 @@ function Workspace() {
             </div>
 
             <div className="workspace-content">
+                {/* ... (Phần form nhập liệu và hiển thị kết quả giữ nguyên, đã bao gồm ở trên) ... */}
                 <div className="panel input-panel">
                     <div className="panel-header"><h3>Cấu hình Request</h3></div>
                     <div className="form-group row" style={{ display: 'flex', gap: '10px' }}>
                         <select name="method" value={activeTab.method} onChange={handleChange} className="method-select">
-                            <option value="GET">GET</option>
-                            <option value="POST">POST</option>
-                            <option value="PUT">PUT</option>
-                            <option value="DELETE">DELETE</option>
+                            <option value="GET">GET</option><option value="POST">POST</option>
+                            <option value="PUT">PUT</option><option value="DELETE">DELETE</option>
                         </select>
                         <input type="text" name="url" value={activeTab.url} onChange={handleChange} placeholder="Nhập API URL..." style={{ flex: 1 }}/>
                         <button onClick={runTest} disabled={activeTab.loading} className="run-btn" style={{ width: '120px', margin: 0 }}>
@@ -222,19 +240,33 @@ function Workspace() {
                 </div>
             </div>
 
-            {/* --- GIAO DIỆN MODAL LỊCH SỬ CỰC ĐẸP --- */}
+            {/* --- GIAO DIỆN MODAL LỊCH SỬ NÂNG CẤP --- */}
             {isHistoryOpen && (
                 <div className="modal-overlay">
-                    <div className="modal-content">
+                    <div className="modal-content" style={{ width: '900px' }}>
                         <div className="modal-header">
                             <h3>Lịch sử & Báo cáo Kiểm thử</h3>
                             <button className="close-modal" onClick={() => setIsHistoryOpen(false)}>✕</button>
                         </div>
+                        
+                        {/* Thanh công cụ Lọc (Filter) */}
+                        <div className="filter-bar">
+                            <div className="filter-group">
+                                <label>Từ ngày:</label>
+                                <input type="date" value={startDate} onChange={(e) => setStartDate(e.target.value)} />
+                            </div>
+                            <div className="filter-group">
+                                <label>Đến ngày:</label>
+                                <input type="date" value={endDate} onChange={(e) => setEndDate(e.target.value)} />
+                            </div>
+                            <button className="filter-btn" onClick={() => fetchHistory(1)}>🔍 Lọc dữ liệu</button>
+                        </div>
+
                         <div className="modal-body">
                             {loadingHistory ? (
-                                <p>Đang tải dữ liệu...</p>
+                                <p style={{textAlign: 'center', marginTop: '20px'}}>Đang tải dữ liệu...</p>
                             ) : historyList.length === 0 ? (
-                                <p>Bạn chưa chạy Test Case nào.</p>
+                                <p style={{textAlign: 'center', marginTop: '20px'}}>Không tìm thấy dữ liệu phù hợp.</p>
                             ) : (
                                 <table className="report-table">
                                     <thead>
@@ -242,16 +274,16 @@ function Workspace() {
                                             <th>Thời gian</th>
                                             <th>Method</th>
                                             <th>URL</th>
-                                            <th>Thời gian phản hồi</th>
+                                            <th>Phản hồi</th>
                                             <th>Kết quả</th>
                                         </tr>
                                     </thead>
                                     <tbody>
                                         {historyList.map(item => (
                                             <tr key={item._id}>
-                                                <td>{new Date(item.createdAt).toLocaleString()}</td>
+                                                <td>{new Date(item.createdAt).toLocaleString('vi-VN')}</td>
                                                 <td className={`text-bold ${item.method === 'GET' ? 'text-green' : 'text-red'}`}>{item.method}</td>
-                                                <td style={{maxWidth: '200px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>{item.url}</td>
+                                                <td style={{maxWidth: '250px', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap'}}>{item.url}</td>
                                                 <td>{item.responseTime} ms</td>
                                                 <td>
                                                     <span className={`badge ${item.overallResult === 'PASS' ? 'pass-bg' : 'fail-bg'}`} style={{fontSize: '12px', padding: '4px 8px'}}>
@@ -264,9 +296,21 @@ function Workspace() {
                                 </table>
                             )}
                         </div>
-                        <div className="modal-footer">
-                            <button onClick={exportCSV} className="run-btn" style={{width: 'auto', padding: '8px 20px', background: '#10b981'}}>
-                                📥 Xuất Báo Cáo (CSV)
+                        
+                        <div className="modal-footer" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                            {/* Phân trang (Pagination) */}
+                            <div className="pagination">
+                                <button disabled={currentPage === 1} onClick={() => fetchHistory(currentPage - 1)}>
+                                    ◀ Trước
+                                </button>
+                                <span>Trang <strong>{currentPage}</strong> / {totalPages || 1}</span>
+                                <button disabled={currentPage === totalPages || totalPages === 0} onClick={() => fetchHistory(currentPage + 1)}>
+                                    Sau ▶
+                                </button>
+                            </div>
+
+                            <button onClick={exportExcel} className="run-btn" style={{width: 'auto', padding: '8px 20px', background: '#10b981'}}>
+                                📥 Xuất Excel (.xlsx)
                             </button>
                         </div>
                     </div>
